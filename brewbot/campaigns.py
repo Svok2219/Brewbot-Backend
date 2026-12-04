@@ -1,5 +1,5 @@
 import re
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
 
 import httpx
@@ -17,7 +17,7 @@ ARTWORK_TYPES = {"image/avif": "avif", "image/gif": "gif", "image/jpeg": "jpg", 
 ARTWORK_PATH = re.compile(r"campaigns/[0-9a-f-]{36}\.(?:avif|gif|jpg|png|webp)", re.I)
 MAX_ARTWORK_BYTES = 4 * 1024 * 1024
 BLOB_API = "https://vercel.com/api/blob"
-CAMPAIGN_FIELDS = 'id, headline, supporting_text AS "supportingText", artwork_url AS "artworkUrl"'
+CAMPAIGN_FIELDS = 'id, headline, supporting_text AS "supportingText", artwork_url AS "artworkUrl", target_url AS "targetUrl"'
 
 
 async def active_campaign(request: Request, device_id: str):
@@ -135,6 +135,19 @@ async def save_campaign(request: Request, deviceId: str = ""):
         async with request.form(max_files=1, max_fields=8) as form:
             headline, supporting_text, artwork_url = (form.get(key) for key in ("headline", "supportingText", "artworkUrl"))
             file = form.get("artwork")
+            raw_target = form.get("targetUrl")
+            if raw_target is not None and not isinstance(raw_target, str):
+                fail(400, "Enter a valid advertiser URL.")
+            target_url = raw_target.strip() if raw_target else None
+            if target_url:
+                try:
+                    target = urlsplit(target_url)
+                    valid_target = (target.scheme in ("http", "https") and bool(target.hostname)
+                                    and target.username is None and target.password is None)
+                except ValueError:
+                    valid_target = False
+                if not valid_target or len(target_url) > 2048:
+                    fail(400, "Enter a valid advertiser URL.")
             if (not all(isinstance(value, str) for value in (headline, supporting_text, artwork_url))
                     or file is not None and not isinstance(file, UploadFile)):
                 fail(400, "Check the campaign details and try again.")
@@ -162,12 +175,14 @@ async def save_campaign(request: Request, deviceId: str = ""):
             artwork_url = existing["artworkUrl"]
 
         row = await query(request, f"""
-            INSERT INTO campaigns (device_id, headline, supporting_text, artwork_url, is_active)
-            VALUES (%s, %s, %s, %s, true)
+            INSERT INTO campaigns (device_id, headline, supporting_text, artwork_url, target_url, is_active)
+            VALUES (%s, %s, %s, %s, %s, true)
             ON CONFLICT (device_id) WHERE is_active DO UPDATE SET headline = EXCLUDED.headline,
-                supporting_text = EXCLUDED.supporting_text, artwork_url = EXCLUDED.artwork_url, updated_at = now()
+                supporting_text = EXCLUDED.supporting_text, artwork_url = EXCLUDED.artwork_url,
+                target_url = CASE WHEN %s THEN EXCLUDED.target_url ELSE campaigns.target_url END,
+                updated_at = now()
             RETURNING {CAMPAIGN_FIELDS}
-        """, (deviceId, headline, supporting_text, artwork_url or None))
+        """, (deviceId, headline, supporting_text, artwork_url or None, target_url, raw_target is not None))
     except DB_ERROR:
         if uploaded:
             try:
@@ -176,3 +191,19 @@ async def save_campaign(request: Request, deviceId: str = ""):
                 logger.warning("Campaign artwork cleanup failed")
         fail(503, "Campaign could not be saved.")
     return {"campaign": serialize(row, deviceId), "warning": warning}
+
+
+@router.delete("/admin/campaign", dependencies=[Depends(require_admin)])
+async def remove_campaign(request: Request, deviceId: str = ""):
+    require_origin(request)
+    if not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "Select a valid device.")
+    try:
+        if not await active_device(request, deviceId):
+            fail(404, "Active device not found.")
+        await query(request, """
+            UPDATE campaigns SET is_active = false, updated_at = now() WHERE device_id = %s AND is_active
+        """, (deviceId,))
+    except DB_ERROR:
+        fail(503, "Campaign could not be removed.")
+    return {"campaign": None}

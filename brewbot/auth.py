@@ -1,12 +1,13 @@
 import base64
-import hashlib
 import hmac
 import re
 import time
 
 from fastapi import APIRouter, Request, Response
 
-from .core import DB_ERROR, clean, env, fail, json_body, public_origin, query, require_origin
+from .core import DB_ERROR, DEVICE_ID, clean, env, fail, json_body, public_origin, query, require_origin
+
+from .passwords import decode, encode, verify_password
 
 router = APIRouter(prefix="/api")
 ADMIN_COOKIE = "brewbot_admin_session"
@@ -17,6 +18,8 @@ MAINTAINER_AGE = 12 * 60 * 60
 
 def signature(payload: str, role: str) -> str:
     secret = env(f"{role.upper()}_SESSION_SECRET") or env("BETTER_AUTH_SECRET")
+    if role == "account" and not secret:
+        secret = env("ADMIN_SESSION_SECRET") or env("MAINTAINER_SESSION_SECRET")
     if len(secret) < 32:
         raise ValueError("Missing session signing secret")
     digest = hmac.digest(secret.encode(), payload.encode(), "sha256")
@@ -65,13 +68,30 @@ async def require_admin(request: Request):
         fail(401, "Admin access required.")
 
 
-def maintainer_user(request: Request) -> bool:
-    return session_subject(request, "maintainer", MAINTAINER_COOKIE) == "maintainer"
+async def maintainer_device(request: Request):
+    subject = session_subject(request, "maintainer", MAINTAINER_COOKIE)
+    if not subject:
+        return None
+    try:
+        device_id = decode(subject).decode()
+    except (ValueError, UnicodeError):
+        return None
+    if not DEVICE_ID.fullmatch(device_id):
+        return None
+    try:
+        return await query(request, """
+            SELECT device_id AS "deviceId", university_name AS "universityName", location_name AS "locationName"
+            FROM devices WHERE device_id = %s AND is_active
+        """, (device_id,))
+    except DB_ERROR:
+        fail(503, "Maintainer access could not be verified.")
 
 
-def require_maintainer(request: Request):
-    if not maintainer_user(request):
+async def require_maintainer(request: Request) -> str:
+    device = await maintainer_device(request)
+    if not device:
         fail(401, "Maintainer access required.")
+    return device["deviceId"]
 
 
 @router.get("/admin/session")
@@ -82,7 +102,8 @@ async def admin_session(request: Request):
 
 @router.get("/maintainer/session")
 async def maintainer_session(request: Request):
-    return {"authorized": maintainer_user(request)}
+    device = await maintainer_device(request)
+    return {"device": device, "authorized": device is not None}
 
 
 @router.post("/admin/sign-in")
@@ -118,18 +139,21 @@ async def admin_sign_out(request: Request, response: Response):
 @router.post("/maintainer/sign-in")
 async def maintainer_sign_in(request: Request, response: Response):
     require_origin(request)
-    passcode = (await json_body(request)).get("passcode")
-    if not isinstance(passcode, str) or not 1 <= len(passcode) <= 1024:
-        fail(400, "Enter the maintainer passcode.")
-    expected = env("MAINTAINER_PASSCODE")
+    body = await json_body(request)
+    email = clean(body.get("email")).lower()
+    password = body.get("password")
+    if not email or len(email) > 254 or "@" not in email or not isinstance(password, str) or not 1 <= len(password) <= 1024:
+        fail(400, "Enter your maintainer email and password.")
     try:
-        if len(expected) < 12:
-            raise ValueError("Missing maintainer passcode")
-        if not hmac.compare_digest(hashlib.sha256(expected.encode()).digest(), hashlib.sha256(passcode.encode()).digest()):
-            fail(401, "The maintainer passcode is incorrect.")
-        write_cookie(response, request, MAINTAINER_COOKIE, "maintainer", "maintainer", MAINTAINER_AGE)
-    except ValueError:
-        fail(503, "Maintainer access is not configured. Ask the owner to set up the maintainer passcode.")
+        maintainer = await query(request, """
+            SELECT m.device_id, m.password_hash FROM device_maintainers m
+            JOIN devices d USING (device_id) WHERE lower(m.email) = %s AND d.is_active
+        """, (email,))
+        if not await verify_password(password, maintainer["password_hash"] if maintainer else None):
+            fail(401, "Email or password is incorrect.")
+        write_cookie(response, request, MAINTAINER_COOKIE, "maintainer", encode(maintainer["device_id"].encode()), MAINTAINER_AGE)
+    except (*DB_ERROR, ValueError):
+        fail(503, "Maintainer sign-in is unavailable.")
     return {"success": True}
 
 

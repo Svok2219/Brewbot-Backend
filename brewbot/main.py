@@ -8,7 +8,7 @@ from fastapi.responses import JSONResponse
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from . import auth, campaigns, catalog, payments, rfid
+from . import accounts, auth, campaigns, catalog, devices, payments, purchase, rfid
 from .core import env
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
@@ -47,5 +47,5 @@ async def health():
     return {"status": "ok"}
 
 
-for router in (auth.router, catalog.router, campaigns.router, rfid.router, payments.router):
+for router in (auth.router, catalog.router, campaigns.router, devices.router, accounts.router, rfid.router, payments.router, purchase.router):
     app.include_router(router)

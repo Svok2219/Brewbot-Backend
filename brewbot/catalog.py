@@ -56,9 +56,16 @@ async def product(request: Request, product_id: str, deviceId: str = ""):
 
 
 @router.get("/admin/products", dependencies=admin)
-async def all_products(request: Request):
+async def all_products(request: Request, deviceId: str = ""):
+    if deviceId and not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "Select a valid device.")
     try:
-        rows = await query(request, f"SELECT {PRODUCT_FIELDS} FROM products ORDER BY sort_order, name", many=True)
+        if deviceId and not await active_device(request, deviceId):
+            fail(404, "Active device not found.")
+        rows = await query(request, f"""
+            SELECT {PRODUCT_FIELDS} FROM products
+            WHERE (%s = '' OR device_id = %s) ORDER BY sort_order, name
+        """, (deviceId, deviceId), many=True)
     except DB_ERROR:
         fail(503, "Products could not be loaded.")
     return {"products": rows}
@@ -109,15 +116,21 @@ async def create_product(request: Request):
 
 
 @router.patch("/admin/products/{product_id}", dependencies=admin)
-async def update_product(request: Request, product_id: str):
+async def update_product(request: Request, product_id: str, deviceId: str = ""):
     require_origin(request)
-    values = product_values(await json_body(request))
+    body = await json_body(request)
+    values = product_values(body)
+    requested_device = body.get("deviceId", deviceId)
+    if not isinstance(requested_device, str) or (requested_device and not DEVICE_ID.fullmatch(requested_device)):
+        fail(400, "Select a valid device.")
+    if deviceId and deviceId != requested_device:
+        fail(400, "Product device does not match the selected device.")
     try:
         row = await query(request, f"""
             UPDATE products SET name = %s, description = %s, image_url = %s, price_paisa = %s, stock = %s,
               sort_order = %s, is_active = %s, updated_at = now()
-            WHERE id = %s RETURNING {PRODUCT_FIELDS}
-        """, (*values, product_id))
+            WHERE id = %s AND (%s = '' OR device_id = %s) RETURNING {PRODUCT_FIELDS}
+        """, (*values, product_id, requested_device, requested_device))
     except DB_ERROR:
         fail(500, "Product could not be updated.")
     if not row:
@@ -126,12 +139,15 @@ async def update_product(request: Request, product_id: str):
 
 
 @router.delete("/admin/products/{product_id}", dependencies=admin)
-async def archive_product(request: Request, product_id: str):
+async def archive_product(request: Request, product_id: str, deviceId: str = ""):
     require_origin(request)
+    if deviceId and not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "Select a valid device.")
     try:
         row = await query(request, """
-            UPDATE products SET is_active = false, updated_at = now() WHERE id = %s RETURNING id
-        """, (product_id,))
+            UPDATE products SET is_active = false, updated_at = now()
+            WHERE id = %s AND (%s = '' OR device_id = %s) RETURNING id
+        """, (product_id, deviceId, deviceId))
     except DB_ERROR:
         fail(500, "Product could not be archived.")
     if not row:
@@ -145,6 +161,7 @@ async def dashboard(request: Request):
         orders = await query(request, """
             SELECT p.customer_order_id AS id, p.created_at AS "createdAt", p.product_name AS "productName",
               p.status, p.amount_paisa AS "amountPaisa", p.eps_transaction_id AS "paymentReference",
+              p.payment_method AS "paymentMethod",
               p.device_id AS "deviceId", d.location_name AS "locationName"
             FROM payment_attempts p LEFT JOIN devices d USING (device_id)
             ORDER BY p.created_at DESC LIMIT 100
