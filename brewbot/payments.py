@@ -52,13 +52,13 @@ async def initialize(request: Request):
     body = await json_body(request)
     if not body:
         fail(400, "Please review the checkout details and try again.")
-    device_id = body.get("deviceId", False)
-    if device_id == "":
-        device_id = None
+    device_id = clean(body.get("deviceId"))
+    if not DEVICE_ID.fullmatch(device_id):
+        fail(400, "This checkout requires a valid device. Please return to the menu and try again.")
     try:
-        product = await available_product(request, body.get("productId"))
-        if not product or device_id is not None and (not isinstance(device_id, str) or not DEVICE_ID.fullmatch(device_id)):
-            fail(400, "This checkout could not be started. Please return to the menu and try again.")
+        product = await available_product(request, body.get("productId"), device_id)
+        if not product:
+            fail(400, "This product is unavailable for the selected device.")
         transaction_id, order_id, token = payment_ids("BREW-")
         await query(request, """
             INSERT INTO payment_attempts (merchant_transaction_id, customer_order_id, result_token,
@@ -161,8 +161,9 @@ async def settle(request: Request, table: str, transaction_id: str, attempt: dic
             """, (updated["amount_paisa"], updated["rfid_user_id"]))
         else:
             await connection.execute("""
-                UPDATE products SET stock = stock - 1 WHERE id = %s AND stock > 0
-            """, (updated["product_id"],))
+                UPDATE products SET stock = stock - 1
+                WHERE id = %s AND device_id = COALESCE(%s, device_id) AND stock > 0
+            """, (updated["product_id"], updated["device_id"]))
 
 
 async def payment_return(request: Request, table: str):

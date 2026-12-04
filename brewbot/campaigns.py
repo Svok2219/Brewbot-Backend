@@ -1,4 +1,5 @@
 import re
+from urllib.parse import urlencode
 from uuid import uuid4
 
 import httpx
@@ -6,8 +7,8 @@ from fastapi import APIRouter, Depends, Request, Response
 from starlette.datastructures import UploadFile
 
 from .auth import require_admin
-from .catalog import allowed_image
-from .core import DB_ERROR, env, fail, logger, query, require_origin
+from .catalog import active_device, allowed_image
+from .core import DB_ERROR, DEVICE_ID, env, fail, logger, query, require_origin
 
 router = APIRouter(prefix="/api")
 ARTWORK_URL = "/api/campaign/artwork"
@@ -19,8 +20,15 @@ BLOB_API = "https://vercel.com/api/blob"
 CAMPAIGN_FIELDS = 'id, headline, supporting_text AS "supportingText", artwork_url AS "artworkUrl"'
 
 
-async def active_campaign(request: Request):
-    return await query(request, f"SELECT {CAMPAIGN_FIELDS} FROM campaigns WHERE is_active LIMIT 1")
+async def active_campaign(request: Request, device_id: str):
+    return await query(request, f"""
+        SELECT {CAMPAIGN_FIELDS} FROM campaigns WHERE device_id = %s AND is_active
+          AND EXISTS (SELECT 1 FROM devices WHERE devices.device_id = campaigns.device_id AND devices.is_active)
+    """, (device_id,))
+
+
+def artwork_url_for(device_id: str) -> str:
+    return f"{ARTWORK_URL}?{urlencode({'deviceId': device_id})}"
 
 
 def private_path(value: str | None) -> str | None:
@@ -30,9 +38,9 @@ def private_path(value: str | None) -> str | None:
     return None
 
 
-def serialize(row):
+def serialize(row, device_id: str):
     if row and private_path(row["artworkUrl"]):
-        row["artworkUrl"] = ARTWORK_URL
+        row["artworkUrl"] = artwork_url_for(device_id)
     return row
 
 
@@ -72,17 +80,21 @@ async def delete_artwork(request: Request, path: str):
 
 @router.get("/campaign")
 @router.get("/admin/campaign", dependencies=[Depends(require_admin)])
-async def campaign(request: Request):
+async def campaign(request: Request, deviceId: str = ""):
+    if not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "A valid device is required.")
     try:
-        return {"campaign": serialize(await active_campaign(request))}
+        return {"campaign": serialize(await active_campaign(request, deviceId), deviceId)}
     except DB_ERROR:
         fail(503, "The campaign is temporarily unavailable.")
 
 
 @router.get("/campaign/artwork")
-async def artwork(request: Request):
+async def artwork(request: Request, deviceId: str = ""):
+    if not DEVICE_ID.fullmatch(deviceId):
+        return Response(status_code=404)
     try:
-        row = await active_campaign(request)
+        row = await active_campaign(request, deviceId)
         path = private_path(row["artworkUrl"]) if row else None
         if not path:
             return Response(status_code=404)
@@ -110,11 +122,16 @@ async def artwork(request: Request):
 
 
 @router.put("/admin/campaign", dependencies=[Depends(require_admin)])
-async def save_campaign(request: Request):
+async def save_campaign(request: Request, deviceId: str = ""):
     require_origin(request)
+    if not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "Choose an active device for this campaign.")
     uploaded = None
     warning = None
+    scoped_artwork_url = artwork_url_for(deviceId)
     try:
+        if not await active_device(request, deviceId):
+            fail(400, "Choose an active device for this campaign.")
         async with request.form(max_files=1, max_fields=8) as form:
             headline, supporting_text, artwork_url = (form.get(key) for key in ("headline", "supportingText", "artworkUrl"))
             file = form.get("artwork")
@@ -124,6 +141,8 @@ async def save_campaign(request: Request):
             headline, supporting_text, artwork_url = (value.strip() for value in (headline, supporting_text, artwork_url))
             if not 1 <= len(headline) <= 100 or len(supporting_text) > 400 or len(artwork_url) > 2048 or not allowed_image(artwork_url):
                 fail(400, "Check the campaign details and try again.")
+            if artwork_url.partition("?")[0] == ARTWORK_URL and artwork_url != scoped_artwork_url:
+                fail(400, "Choose artwork for the selected device.")
             if file and file.size:
                 content_type = (file.content_type or "").lower()
                 if content_type not in ARTWORK_TYPES or file.size > MAX_ARTWORK_BYTES:
@@ -136,19 +155,19 @@ async def save_campaign(request: Request):
 
         if uploaded:
             artwork_url = PRIVATE_PREFIX + uploaded
-        elif artwork_url == ARTWORK_URL:
-            existing = await active_campaign(request)
+        elif artwork_url == scoped_artwork_url:
+            existing = await active_campaign(request, deviceId)
             if not existing or not private_path(existing["artworkUrl"]):
                 fail(409, "Campaign artwork could not be verified.")
             artwork_url = existing["artworkUrl"]
 
         row = await query(request, f"""
-            INSERT INTO campaigns (headline, supporting_text, artwork_url, is_active)
-            VALUES (%s, %s, %s, true)
-            ON CONFLICT (is_active) WHERE is_active DO UPDATE SET headline = EXCLUDED.headline,
+            INSERT INTO campaigns (device_id, headline, supporting_text, artwork_url, is_active)
+            VALUES (%s, %s, %s, %s, true)
+            ON CONFLICT (device_id) WHERE is_active DO UPDATE SET headline = EXCLUDED.headline,
                 supporting_text = EXCLUDED.supporting_text, artwork_url = EXCLUDED.artwork_url, updated_at = now()
             RETURNING {CAMPAIGN_FIELDS}
-        """, (headline, supporting_text, artwork_url or None))
+        """, (deviceId, headline, supporting_text, artwork_url or None))
     except DB_ERROR:
         if uploaded:
             try:
@@ -156,4 +175,4 @@ async def save_campaign(request: Request):
             except (httpx.HTTPError, ValueError):
                 logger.warning("Campaign artwork cleanup failed")
         fail(503, "Campaign could not be saved.")
-    return {"campaign": serialize(row), "warning": warning}
+    return {"campaign": serialize(row, deviceId), "warning": warning}

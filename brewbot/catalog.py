@@ -5,12 +5,12 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, Request
 
 from .auth import require_admin
-from .core import DB_ERROR, clean, fail, json_body, query, require_origin
+from .core import DB_ERROR, DEVICE_ID, clean, fail, json_body, query, require_origin
 
 router = APIRouter(prefix="/api")
 admin = [Depends(require_admin)]
 PRODUCT_FIELDS = """id, name, description, price_paisa AS "pricePaisa", image_url AS image,
-    stock, is_active AS "isActive", sort_order AS "sortOrder", updated_at AS "updatedAt" """
+    stock, is_active AS "isActive", sort_order AS "sortOrder", updated_at AS "updatedAt", device_id AS "deviceId" """
 DEVICE_FIELDS = 'device_id AS "deviceId", university_name AS "universityName", location_name AS "locationName"'
 
 
@@ -18,12 +18,14 @@ async def active_device(request: Request, device_id: str):
     return await query(request, f"SELECT {DEVICE_FIELDS} FROM devices WHERE device_id = %s AND is_active", (device_id,))
 
 
-async def available_product(request: Request, product_id):
+async def available_product(request: Request, product_id, device_id: str):
     if not isinstance(product_id, str) or not product_id:
         return None
     return await query(request, f"""
-        SELECT {PRODUCT_FIELDS} FROM products WHERE id = %s AND is_active AND stock > 0
-    """, (product_id,))
+        SELECT {PRODUCT_FIELDS} FROM products
+        WHERE id = %s AND device_id = %s AND is_active AND stock > 0
+          AND EXISTS (SELECT 1 FROM devices WHERE devices.device_id = products.device_id AND devices.is_active)
+    """, (product_id, device_id))
 
 
 @router.get("/devices/{device_id}")
@@ -32,19 +34,25 @@ async def device(request: Request, device_id: str):
 
 
 @router.get("/products")
-async def products(request: Request):
+async def products(request: Request, deviceId: str = ""):
+    if not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "A valid device is required.")
     try:
         rows = await query(request, f"""
-            SELECT {PRODUCT_FIELDS} FROM products WHERE is_active ORDER BY sort_order, name
-        """, many=True)
+            SELECT {PRODUCT_FIELDS} FROM products WHERE device_id = %s AND is_active
+              AND EXISTS (SELECT 1 FROM devices WHERE devices.device_id = products.device_id AND devices.is_active)
+            ORDER BY sort_order, name
+        """, (deviceId,), many=True)
     except DB_ERROR:
         fail(503, "The menu is temporarily unavailable.")
     return {"products": rows}
 
 
 @router.get("/products/{product_id}")
-async def product(request: Request, product_id: str):
-    return {"product": await available_product(request, product_id)}
+async def product(request: Request, product_id: str, deviceId: str = ""):
+    if not DEVICE_ID.fullmatch(deviceId):
+        fail(400, "A valid device is required.")
+    return {"product": await available_product(request, product_id, deviceId)}
 
 
 @router.get("/admin/products", dependencies=admin)
@@ -80,16 +88,23 @@ def product_values(body: dict) -> tuple:
 @router.post("/admin/products", status_code=201, dependencies=admin)
 async def create_product(request: Request):
     require_origin(request)
-    values = product_values(await json_body(request))
+    body = await json_body(request)
+    values = product_values(body)
+    device_id = clean(body.get("deviceId"))
+    if not DEVICE_ID.fullmatch(device_id):
+        fail(400, "Choose an active device for this product.")
     normalized = unicodedata.normalize("NFKD", values[0].lower())
     slug = re.sub(r"[^a-z0-9]+", "-", re.sub("[\u0300-\u036f]", "", normalized)).strip("-") or "product"
     try:
         row = await query(request, f"""
-            INSERT INTO products (name, description, image_url, price_paisa, stock, sort_order, is_active, id)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING {PRODUCT_FIELDS}
-        """, (*values, f"{slug}-{uuid4().hex[:8]}"))
+            INSERT INTO products (name, description, image_url, price_paisa, stock, sort_order, is_active, id, device_id)
+            SELECT %s, %s, %s, %s, %s, %s, %s, %s, device_id FROM devices
+            WHERE device_id = %s AND is_active RETURNING {PRODUCT_FIELDS}
+        """, (*values, f"{slug}-{uuid4().hex[:8]}", device_id))
     except DB_ERROR:
         fail(409, "Product could not be created.")
+    if not row:
+        fail(400, "Choose an active device for this product.")
     return {"product": row}
 
 
